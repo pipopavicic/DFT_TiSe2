@@ -17,6 +17,7 @@ from studija import settings
 def main():
     c = settings(qe.ROOT / "postavke.json")
     qe.verify_pseudo()
+    scratch_series_test(c)
     g = qe.primitive(c)
     sup = qe.supercell(g)
     dis = qe.distorted(sup, c)
@@ -87,6 +88,30 @@ def main():
     print("OK: temperature, geometrija, tri M-sektora, translacije, preklopi i QE formati.")
 
 
+def scratch_series_test(c):
+    """Svaka temperatura dođe na red, a završena disperzija preživi novi prolaz."""
+    with TemporaryDirectory() as tmp, patch.object(qe, "ROOT", Path(tmp) / "projekt"):
+        temperatures = c["temperatures_K"]
+        t = 1200 if 1200 in temperatures else temperatures[0]
+        directory = studija.tdir(c, t) / "fononi_1x1"
+        qe.save_json(directory / "minimum.json", {"nu_M_THz": 2.0})
+        # Oponaša originalno elektronsko stanje koje je ostalo nakon oporavka.
+        original = directory / "tmp" / "tise2.save" / "wfc1.dat"
+        qe.atomic_text(original, "izvorni SCF")
+        with qe.scratch_session(tmp):
+            stages = list(studija.run_order(temperatures, "all", 1))
+            for part in ("m", "mesh", "pes", "rel"):
+                assert [temp for stage, temp in stages if stage == part] == temperatures
+            assert stages.index(("mesh", temperatures[-1])) < stages.index(("pes", temperatures[0]))
+            work = qe.outdir(directory)
+            assert work.is_relative_to(qe.SCRATCH) and not work.is_relative_to(qe.ROOT)
+            qe.atomic_text(work / "privremeno", "radna kopija")
+            with patch.object(qe, "step", side_effect=AssertionError("Završeni račun se ponavlja")):
+                studija.primitive_part(c, t, qe.primitive(c), "mesh")
+        assert original.read_text() == "izvorni SCF" and not work.exists()
+        assert studija.read_json(directory / "minimum.json") == {"nu_M_THz": 2.0}
+
+
 def tracking_test(c, g, sup, e, nu, tmp):
     """Grana promijeni poredak, ostali se vektori na drugoj temperaturi permutiraju."""
     from izvjestaj import rel_branches
@@ -138,7 +163,8 @@ def frozen_test(c, g, sup, d):
     qe.save_json(base / "gamma_2x2_ref" / "zavrseno.json", {"F_eV": -10})
     factor = atomic_mass * (2 * np.pi * 1e12) ** 2 * 1e-20 / elementary_charge
 
-    def harmonic(directory, label, program, input_text):
+    def harmonic(directory, label, program, input_text, *, kind):
+        assert kind == "energy_only"
         coords = input_text.split("ATOMIC_POSITIONS crystal\n")[1].split("K_POINTS")[0].splitlines()
         pos = np.array([[float(v) for v in line.split()[1:4]] for line in coords]) @ sup["cell_A"]
         weighted = ((pos - sup["positions_A"]) * np.sqrt(m.masses(sup))[:, None]).ravel()

@@ -127,6 +127,26 @@ Za prvi pregled rezultata `--part ref` otvori **pomaci_M1_0100K.png** i **pomaci
 
 ## Rad s ograničenim diskovnim prostorom
 
+### Cijela studija na Srcu nakon dovršene disperzije na 1200 K
+
+U Python bilježnici na istoj virtualki pokreni ovu ćeliju. Preuzima novu verziju skripti u privatnu privremenu mapu i čita postavke iz postojeće serije. Sve rezultate sprema pokraj tvojih prethodnih računa.
+
+```bash
+%%bash
+set -e
+cd ~/zadatak/DFT_TiSe2
+kod=$(mktemp -d /tmp/tise2-kod-XXXXXX)
+git clone --quiet --depth 1 https://github.com/pipopavicic/DFT_TiSe2.git "$kod"
+export TISE2_PROJECT_DIR="$PWD"
+python -u "$kod/studija.py" run --scratch /tmp --config racuni/k24_q6_17503ad3bf/postavke.json
+```
+
+Zadani prolaz koristi jednog radnika. Najprije za svih šest temperatura dovršava izravni fonon u M i disperziju primitivne ćelije. Pojedina q-točka dobiva vlastiti QE ispis u `fononi_1x1/nastavak_q/qNN/mesh.out`. Provjerenu matricu `mesh.dynN` zapisuje na trajni disk prije sljedeće točke. Postojeći `minimum.json` potvrđuje već završenu disperziju. Zatim po temperaturama slijede referentni Γ fononi 2×2 i presjeci M1 i 3Q, relaksacija početno distordirane 2×2 strukture i njezini Γ fononi.
+
+Novi veliki radni zapisi svih faza idu pod `/tmp`. Ako se virtualka ugasi, ponovi istu ćeliju. Skripta čita potvrđene rezultate iz `racuni/` i po potrebi ponovi elektronski SCF ili nedovršeni korak. U bilježnicu i `rezultati/status.log` zapisuje stanje svakih 20 minuta. Za objave na GitHubu pokreni ispisanu naredbu `%run` u drugoj Python bilježnici. Ako neka faza vrati pogrešku, objašnjenje se zapisuje u `problemi.json`.
+
+### Manja potrošnja diska bez zasebne radne mape
+
 Na Jupyteru se u zasebnoj ćeliji može uključiti opcija za manju potrošnju diska. Za cijelu studiju pokreni
 
 ```bash

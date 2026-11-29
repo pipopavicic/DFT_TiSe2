@@ -45,7 +45,10 @@ def q_progress(log):
         # Nastavak ima zasebne QE ispise. Potvrđene matrice svih dijelova
         # nalaze se zajedno uz izvornu mesh.dyn0 i ostaju nakon prekida.
         try:
-            with (log.parent / "mesh.dyn0").open() as grid:
+            index = log.parent / "mesh.dyn0"
+            if not index.is_file():
+                index = log.parent / "nastavak_q/q01/mesh.dyn0"
+            with index.open() as grid:
                 next(grid)
                 total = int(next(grid))
             done = 0
@@ -159,7 +162,7 @@ def snapshot(root, temperatures, jobs, message):
             directory = temperature_dir / folder
             if (directory / marker).is_file():
                 value = "gotovo"
-            elif any(directory.glob(output)):
+            elif any(directory.glob(output)) or (output == "mesh.out" and any(directory.glob("nastavak_q/q*/mesh.out"))):
                 value = "započeto"
             else:
                 value = "čeka"

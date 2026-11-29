@@ -37,6 +37,10 @@ NAMES = [
 ]
 
 
+def started(directory, log):
+    return any(directory.glob(log)) or (log == "mesh.out" and any(directory.glob("nastavak_q/q*/mesh.out")))
+
+
 def status(c, output=None):
     rows = []
     for t in c["temperatures_K"]:
@@ -47,7 +51,7 @@ def status(c, output=None):
             states.append(
                 "gotovo"
                 if (d / marker).exists()
-                else ("započeto" if d.is_dir() and any(d.glob(log)) else "čeka")
+                else ("započeto" if started(d, log) else "čeka")
             )
         rows.append([t, *states])
     if output:
@@ -229,7 +233,7 @@ def watch(c):
     previous = None
     while True:
         snapshot = tuple(
-            ((tdir(c, t) / folder / marker).exists(), any((tdir(c, t) / folder).glob(log)))
+            ((tdir(c, t) / folder / marker).exists(), started(tdir(c, t) / folder, log))
             for t in c["temperatures_K"]
             for folder, marker, log in STAGES
         )

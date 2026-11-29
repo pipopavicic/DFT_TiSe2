@@ -4,6 +4,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta
+from itertools import chain
 import json
 import os
 from pathlib import Path
@@ -47,12 +48,13 @@ def settings(path):
 
 def release_scratch(directory, c):
     # Uklanjaju se samo obnovljive QE valne funkcije nakon spremanja trajnih izlaza.
-    p = directory / "tmp"
+    p = qe.outdir(directory)
+    owner = qe.SCRATCH or qe.run_root(c)
     if (
         p.is_dir()
         and not p.is_symlink()
-        and p.resolve().parent == directory.resolve()
-        and qe.run_root(c).resolve() in p.resolve().parents
+        and p.resolve() == p.parent.resolve() / "tmp"
+        and owner.resolve() in p.resolve().parents
     ):
         shutil.rmtree(p)
 
@@ -96,6 +98,18 @@ def primitive_part(c, t, g, part):
     if part == "m" and (d / "M_direktno.json").exists():
         return
     if part == "mesh" and (d / "minimum.json").exists():
+        if qe.SCRATCH is not None:
+            release_scratch(d, c)
+        return
+    if part == "mesh" and qe.SCRATCH is not None:
+        from nastavi_mesh import recover
+
+        inp = d / "mesh.in"
+        if not inp.is_file():
+            qe.atomic_text(inp, qe.ph_input(c, "mesh"))
+        recover(d, c, t, qe.SCRATCH, None, inp.read_text(), qe, mod,
+                ground=qe.outdir(d), prepare_scf=lambda: scf(c, t, g, d))
+        release_scratch(d, c)
         return
     scf(c, t, g, d)
     if part == "m":
@@ -287,6 +301,8 @@ def periodic_status(c, root):
         try:
             disk = shutil.disk_usage(root)
             heading += f" | slobodno {disk.free / 2**30:.2f} od {disk.total / 2**30:.2f} GiB"
+            if qe.SCRATCH is not None:
+                heading += f" | radni disk: {shutil.disk_usage(qe.SCRATCH).free / 2**30:.2f} GiB slobodno"
         except OSError:
             pass
         try:
@@ -397,6 +413,12 @@ def prepare(c):
 
 
 def run_order(temperatures, part, workers):
+    if qe.SCRATCH is not None and part == "all" and workers == 1:
+        # Prvo dovrši primitivnu ćeliju na svim temperaturama, zatim grane 2×2.
+        return chain(
+            ((stage, t) for t in temperatures for stage in ("m", "mesh")),
+            ((stage, t) for t in temperatures for stage in ("pes", "rel")),
+        )
     if part == "all" and qe.low_disk():
         # Uz jednog radnika greška bilo koje faze može zaustaviti seriju prije sljedeće faze.
         stages = ("m", "mesh", "pes", "rel") if workers == 1 else ("m", "all")
@@ -409,6 +431,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["prepare", "run", "report", "status", "watch"])
     parser.add_argument("--config", type=Path, default=qe.ROOT / "postavke.json")
+    parser.add_argument("--scratch", type=Path, help="Radni disk za velike QE datoteke, npr. /tmp")
     parser.add_argument("--temperatures", nargs="+", type=int, help="Npr. 100 200 400")
     parser.add_argument(
         "--part", choices=["all", "relax1", "m", "mesh", "ref", "pes", "rel"], default="all"
@@ -417,6 +440,10 @@ def main():
         "--workers", type=int, choices=[1, 2], default=1, help="Neovisne grane za all"
     )
     args = parser.parse_args()
+    if args.scratch is not None:
+        args.scratch = args.scratch.expanduser().resolve()
+        if args.action != "run" or not args.scratch.is_dir():
+            parser.error("--scratch traži radnju run i postojeću radnu mapu.")
     c = settings(args.config)
     ts = sorted(set(args.temperatures or c["temperatures_K"]))
     if any(t not in c["temperatures_K"] for t in ts):
@@ -449,7 +476,11 @@ def main():
         )
         problems = []
         try:
-            with guard, periodic_status(c, root):
+            with guard, qe.scratch_session(args.scratch), periodic_status(c, root):
+                if args.scratch is not None:
+                    print("Temperature [K]:", *ts, flush=True)
+                    print("Za GitHub status u drugoj Python bilježnici pokreni:", flush=True)
+                    print(f'%run "{Path(__file__).resolve().with_name("github_status.py")}" "{root}"', flush=True)
                 if args.part == "all":
                     qe.save_json(root / "problemi.json", [])
                 for part, t in run_order(ts, args.part, args.workers):
@@ -459,7 +490,7 @@ def main():
                         problems.append({"T_K": t, "faza": part, "poruka": str(exc)})
                         print(f"{t} K / {part}: {exc}", flush=True)
                         qe.save_json(root / "problemi.json", problems)
-                        if qe.low_disk():
+                        if qe.low_disk() and qe.SCRATCH is None:
                             break
                     report(c)
         except Timeout:

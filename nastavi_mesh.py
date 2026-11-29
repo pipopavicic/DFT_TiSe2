@@ -126,12 +126,59 @@ def point_confirmed(stage, iq, grid, points):
         return False
 
 
-def recover(directory, c, t, scratch, points, original, qe, mod):
-    saved = directory / "tmp/tise2.save"
+def copy_ground_state(source, destination, pseudo_dir, pseudos):
+    """Kopiraj elektronsko stanje i valne funkcije koje ph.x čita."""
+    saved = destination / "tise2.save"
+    shutil.copytree(source / saved.name, saved)
+    for name, _ in pseudos.values():
+        if not (saved / name).is_file():
+            shutil.copy2(pseudo_dir / name, saved / name)
+    for wfc in source.glob("tise2.wfc*"):
+        if wfc.is_file():
+            shutil.copy2(wfc, destination / wfc.name)
+
+
+def recover(directory, c, t, scratch, points, original, qe, mod, *, ground=None, prepare_scf=None):
     geometry = json.loads((directory.parent / "relax_1x1/geometrija.json").read_text(encoding="utf-8-sig"))
     steps = directory / "nastavak_q"
-    steps.mkdir(exist_ok=True)
-    grid, _ = q_grid(directory / "mesh.dyn0")
+    steps.mkdir(parents=True, exist_ok=True)
+    ground = ground or directory / "tmp"
+    expected = (c["q_mesh"], c["q_mesh"], 1)
+
+    def calculate(iq):
+        nonlocal prepare_scf
+        if prepare_scf is not None:
+            prepare_scf()
+            prepare_scf = None
+        stage = steps / f"q{iq:02}"
+        print(f"{t} K, računam q {iq}. Izlaz: {stage / 'mesh.out'}", flush=True)
+        with tempfile.TemporaryDirectory(prefix=f"tise2-{t}K-q{iq}-", dir=scratch) as temp:
+            work = Path(temp)
+            copy_ground_state(ground, work, qe.ROOT / "pseudo", qe.UPF)
+            qe.step(stage, "mesh", "ph", resumed_input(original, iq, work), ["mesh.dyn0", f"mesh.dyn{iq}"])
+
+    index = directory / "mesh.dyn0"
+    if points is None:
+        try:
+            grid, points = q_grid(index)
+        except (FileNotFoundError, ValueError):
+            # Prvi račun na novoj temperaturi daje i popis cijele reducirane mreže.
+            first = steps / "q01"
+            try:
+                grid, points = q_grid(first / index.name)
+                ready = point_confirmed(first, 1, expected, points)
+            except (FileNotFoundError, ValueError):
+                ready = False
+            if not ready:
+                calculate(1)
+                grid, points = q_grid(first / index.name)
+                if not point_confirmed(first, 1, expected, points):
+                    raise ValueError(f"Prva q-točka i mreža za {t} K nisu potvrđene.")
+            install_file(first / index.name, index)
+    else:
+        grid, _ = q_grid(index)
+    if grid != expected:
+        raise ValueError(f"Mreža u {index} ne odgovara postavkama.")
     for iq, q in enumerate(points, 1):
         target = directory / f"mesh.dyn{iq}"
         if complete_matrix(target, q):
@@ -143,19 +190,7 @@ def recover(directory, c, t, scratch, points, original, qe, mod):
             if not (stage / "izvorna_nepotpuna.dyn").exists():
                 install_file(target, stage / "izvorna_nepotpuna.dyn")
         if not point_confirmed(stage, iq, grid, points):
-            print(f"Računam q {iq}/{len(points)}. Izlaz: {stage / 'mesh.out'}", flush=True)
-            with tempfile.TemporaryDirectory(prefix=f"tise2-{t}K-q{iq}-", dir=scratch) as temp:
-                work = Path(temp)
-                shutil.copytree(saved, work / saved.name)
-                for name, _ in qe.UPF.values():
-                    pseudo = work / saved.name / name
-                    if not pseudo.is_file():
-                        shutil.copy2(qe.ROOT / "pseudo" / name, pseudo)
-                for wfc in saved.parent.glob("tise2.wfc*"):
-                    if wfc.is_file():
-                        shutil.copy2(wfc, work / wfc.name)
-                qe.step(stage, "mesh", "ph", resumed_input(original, iq, work),
-                        ["mesh.dyn0", target.name])
+            calculate(iq)
             if not point_confirmed(stage, iq, grid, points):
                 raise ValueError(f"Mreža ili matrica za q {iq} nije potvrđena. Sačuvan je prethodni izlaz.")
         install_file(stage / target.name, target)

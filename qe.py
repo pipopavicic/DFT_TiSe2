@@ -1,9 +1,11 @@
 """Ulazi za QE i izvođenje jednog koraka s provjerom konvergencije."""
 
-from pathlib import Path
+from contextlib import contextmanager
 import hashlib
+from itertools import chain
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
@@ -13,7 +15,8 @@ import xml.etree.ElementTree as ET
 import numpy as np
 from scipy.constants import physical_constants
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(os.environ.get("TISE2_PROJECT_DIR", Path(__file__).resolve().parent)).expanduser().resolve()
+SCRATCH = None
 RY_EV = physical_constants["Rydberg constant times hc in eV"][0]
 BOHR_A = physical_constants["Bohr radius"][0] * 1e10
 KB_EV = physical_constants["Boltzmann constant in eV/K"][0]
@@ -55,6 +58,37 @@ def verify_pseudo():
 def run_root(config):
     key = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()[:10]
     return ROOT / "racuni" / f"k{config['k_mesh']}_q{config['q_mesh']}_{key}"
+
+
+@contextmanager
+def scratch_session(base):
+    """Jedna privatna radna mapa za trajanje pokrenute serije."""
+    global SCRATCH
+    if base is None:
+        yield
+        return
+    with tempfile.TemporaryDirectory(prefix="tise2-serija-", dir=base) as name:
+        previous = SCRATCH
+        SCRATCH = Path(name).resolve()
+        try:
+            yield
+        finally:
+            SCRATCH = previous
+
+
+def outdir(directory):
+    if SCRATCH is None:
+        return directory / "tmp"
+    return SCRATCH / directory.resolve().relative_to(ROOT / "racuni") / "tmp"
+
+
+def has_ground_state(work):
+    saved = work / "tise2.save"
+    schema = saved / "data-file-schema.xml"
+    waves = chain(saved.glob("wfc*"), work.glob("tise2.wfc*"))
+    return schema.is_file() and schema.stat().st_size > 0 and any(
+        p.is_file() and p.stat().st_size > 0 for p in waves
+    )
 
 
 def geom(cell, symbols, positions):
@@ -231,12 +265,38 @@ def step(directory, label, program, contents, needed=(), kind=None):
     binary = executable(program)
     binary_signature = f"\n{Path(binary).name}\n{Path(binary).stat().st_size}"
     fingerprint = hashlib.sha256((contents + binary_signature).encode()).hexdigest()
-    if receipt.exists() and log.is_file() and all((directory / p).is_file() for p in needed):
-        previous = json.loads(receipt.read_text())
-        if previous.get("workflow_sha256", previous["input_sha256"]) == fingerprint:
-            return log
+    work = outdir(directory)
+    outputs = [
+        work / p.relative_to("tmp") if p.is_relative_to("tmp") else directory / p
+        for p in map(Path, needed)
+    ]
+
+    def outputs_present():
+        return all(p.is_file() for p in outputs) and (kind != "phonon_scf" or has_ground_state(work))
+
+    if receipt.is_file() and log.is_file():
+        try:
+            previous = json.loads(receipt.read_text())
+        except ValueError:
+            previous = {}
+        if (previous.get("workflow_sha256") or previous.get("input_sha256")) == fingerprint:
+            if (kind == "phonon_scf" and SCRATCH is not None and not work.exists()
+                    and has_ground_state(directory / "tmp")):
+                from nastavi_mesh import copy_ground_state
+
+                work.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(dir=work.parent) as tmp:
+                    seed = Path(tmp) / "scf"
+                    copy_ground_state(directory / "tmp", seed, ROOT / "pseudo", UPF)
+                    seed.rename(work)
+            if outputs_present():
+                return log
     receipt.unlink(missing_ok=True)
     actual_input = disk_saving_input(contents, program, kind) if low_disk() else contents
+    if SCRATCH is not None and program in ("pw", "ph") and "outdir='./tmp'" in actual_input:
+        work.mkdir(parents=True, exist_ok=True)
+        quoted = work.as_posix().replace("'", "''")
+        actual_input = actual_input.replace("outdir='./tmp'", f"outdir='{quoted}'")
     atomic_text(inp, actual_input)
     cmd = [binary, "-in", inp.name]
     ranks = int(os.environ.get("TISE2_MPI_RANKS", "1"))
@@ -270,7 +330,7 @@ def step(directory, label, program, contents, needed=(), kind=None):
     )
     if kind == "relax":
         ok = ok and "bfgs converged" in output.lower()
-    if not ok or not all((directory / p).is_file() for p in needed):
+    if not ok or not outputs_present():
         raise RuntimeError(f"{label} nije potvrđen (kod {run.returncode}). Pogledaj {log}.")
     record = {"input_sha256": fingerprint, "command": [Path(x).name if x == binary else x for x in cmd]}
     if actual_input != contents:
@@ -282,7 +342,7 @@ def step(directory, label, program, contents, needed=(), kind=None):
 
 
 def final_geometry(directory, g):
-    tree = ET.parse(directory / "tmp/tise2.save/data-file-schema.xml")
+    tree = ET.parse(outdir(directory) / "tise2.save/data-file-schema.xml")
     # QE zapisuje završne kartezijske koordinate u Bohrima. Zadržavamo isti redoslijed atoma.
     out = next(el for el in tree.getroot() if el.tag.split("}")[-1] == "output")
     block = out.find("atomic_structure/atomic_positions")
