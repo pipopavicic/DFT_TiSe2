@@ -30,7 +30,7 @@ GBRV = {
 }
 TRIALS = [(800, 40, 200), (1200, 40, 200), (1200, 50, 250), (1200, 40, 160)]
 COLUMNS = ["T_K", "ecutwfc_Ry", "ecutrho_Ry", "GBRV_M_THz", "PAW_M_THz", "izvor_PAW",
-           "GBRV_minus_PAW_THz", "SCF_min", "DFPT_M_min", "uzorkovani_scratch_MiB"]
+           "GBRV_minus_PAW_THz", "SCF_min", "DFPT_M_min", "uzorkovani_scratch_MiB", "usporedni_nacin"]
 
 
 def get_pseudos(folder):
@@ -169,13 +169,18 @@ def report(output, jobs):
             a = read_json(result)
             nu = a["nu_M_THz"]
             rows.append([t, w, rho, nu, old, source, round(nu - old, 6),
-                         a["SCF_min"], a["DFPT_M_min"], a["uzorkovani_scratch_MiB"]])
+                         a["SCF_min"], a["DFPT_M_min"], a["uzorkovani_scratch_MiB"],
+                         a.get("usporedni_nacin", False)])
     csv_out(output / "usporedba.csv", COLUMNS, rows)
     return len(rows)
 
 
 @contextmanager
-def available(series, output):
+def available(series, output, simultaneous):
+    if simultaneous:
+        log(output, "Dopušten istodobni rad s glavnom serijom. Proba koristi jednu CPU nit.")
+        yield True
+        return
     guard = FileLock(str(series / ".cijela_serija.lock"))
     try:
         guard.acquire(timeout=0)
@@ -197,7 +202,12 @@ def main():
     parser.add_argument("--serija", type=Path, default=PROJECT / "racuni" / "k24_q6_17503ad3bf")
     parser.add_argument("--scratch", type=Path, default=Path("/tmp"))
     parser.add_argument("--pripremi", action="store_true", help="Samo pripremi ulaze i ispiši PAW reference.")
+    parser.add_argument("--usporedno", action="store_true",
+                        help="Dopusti probu uz već pokrenutu seriju, s jednom CPU niti.")
     args = parser.parse_args()
+    if args.usporedno:
+        os.environ["TISE2_MPI_RANKS"] = "1"
+        os.environ["TISE2_THREADS"] = "1"
     series = args.serija.expanduser().resolve(strict=True)
     output = series / "provjera_gbrv"
     output.mkdir(exist_ok=True)
@@ -208,7 +218,7 @@ def main():
         if report(output, jobs) == len(jobs) or args.pripremi:
             print(output / "usporedba.csv", flush=True)
             return
-        with available(series, output) as free:
+        with available(series, output, args.usporedno) as free:
             if not free:
                 return
             for t, w, rho, old, _, case in jobs:
@@ -225,7 +235,8 @@ def main():
                     shutil.copyfile(scratch / "pointM.dyn", case / "pointM.dyn")
                     qe.save_json(result, {"nu_M_THz": nu, "SCF_min": round(scf_time, 3),
                                  "DFPT_M_min": round(ph_time, 3),
-                                 "uzorkovani_scratch_MiB": round(max(scf_disk, ph_disk), 2)})
+                                 "uzorkovani_scratch_MiB": round(max(scf_disk, ph_disk), 2),
+                                 "usporedni_nacin": args.usporedno})
                 report(output, jobs)
                 log(output, f"{t} K, {w}/{rho} Ry | GBRV {nu:+.4f} THz | PAW {old:+.4f} THz")
         log(output, f"Gotovo. Tablica: {output / 'usporedba.csv'}")
